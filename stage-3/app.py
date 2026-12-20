@@ -832,6 +832,8 @@ class Planner:
         self.deadline = time.monotonic() + 0.5
         self.dver, self.dead = {}, {}
         self.nodes = 0
+        self.trunc = False
+        self.closec = {}
 
     def rel(self, p, txt):
         k = (p, txt)
@@ -883,6 +885,7 @@ class Planner:
         if not v:
             return new
         if len(new) >= limit:
+            self.trunc = True
             return None
         kind, x, y, rng = v[0]
         if kind == "a":
@@ -913,12 +916,21 @@ class Planner:
         if p in base:
             return None
         room = self.slots - (self.plain_n + len(self.shared))
-        closing = [r for r in self.newer(p, packages[p]) if not in_ranges(eco, r["version"], a["ranges"])]
+        ck = (a["advisory_id"], packages[p])
+        closing = self.closec.get(ck)
+        if closing is None:
+            closing = self.closec[ck] = [r for r in self.newer(p, packages[p])
+                                         if not in_ranges(eco, r["version"], a["ranges"])]
+        if room <= 0:
+            if eco == "plain":
+                return None
+            closing = [r for r in closing if (p, r["version"]) in self.shared]
         if not closing:
             return None
         self.nodes = 0
         try:
             for limit in range(1, lmax + 1):
+                self.trunc = False
                 for r in closing:
                     new = {p: r["version"]}
                     if self.extra(list(new.items())) > room:
@@ -926,6 +938,8 @@ class Planner:
                     res = self.dfs(packages, {**base, p: r["version"]}, new, limit, room)
                     if res is not None:
                         return res
+                if not self.trunc:
+                    break
         except Stop:
             if time.monotonic() > self.deadline:
                 raise
