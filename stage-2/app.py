@@ -1,0 +1,1170 @@
+"""Exposure service, stage 2. Standard library only.
+
+State is a plain JSON-safe dict S. Durability: every accepted state change (and every
+stored keyed refusal) is appended to a journal and fsynced before the response is sent.
+On start the journal is replayed through the same code path.
+A package is keyed "<ecosystem> <name>" (pkey) inside the state.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+import threading
+from functools import lru_cache, total_ordering
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, parse_qs
+
+PORT = int(os.environ.get("PORT", "8080"))
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+JOURNAL = os.path.join(DATA_DIR, "journal.jsonl")
+
+LOCK = threading.RLock()
+S = None
+JF = None
+
+ECOS = ("plain", "wren", "heron", "crane")
+ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+NUM = r"(?:0|[1-9][0-9]{0,8})"
+PLAIN_RE = re.compile(r"(%s)\.(%s)\.(%s)" % (NUM, NUM, NUM))
+IDENTS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+WREN_RE = re.compile(r"(%s)\.(%s)\.(%s)(?:-(%s))?(?:\+(%s))?" % (NUM, NUM, NUM, IDENTS, IDENTS))
+NUM_RE = re.compile(NUM)
+HERON_RE = re.compile(r"(?:(%s)!)?(%s(?:\.%s){0,4})(?:(a|b|rc)(%s)|\.(post|dev)(%s))?" % (NUM, NUM, NUM, NUM, NUM))
+CR_EPOCH = re.compile(r"(%s):(.*)" % NUM, re.S)
+CR_CHARS = re.compile(r"[0-9A-Za-z.+~]+")
+CR_PAIRS = re.compile(r"([^0-9]*)([0-9]*)")
+
+
+class ApiError(Exception):
+    def __init__(self, status, code, msg=""):
+        self.status = status
+        self.body = {"error": {"code": code, "message": msg or code}}
+
+
+class Replay(Exception):
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body
+
+
+def bad(msg="invalid request"):
+    return ApiError(422, "validation_failed", msg)
+
+
+def notfound(msg="not found"):
+    return ApiError(404, "not_found", msg)
+
+
+# ---------------------------------------------------------------- versions
+def _crane_weight(ch):
+    if ch == "~":
+        return -1
+    if ch == ".":
+        return 200
+    if ch == "+":
+        return 300
+    return ord(ch)
+
+
+def _crane_part(s):
+    out = []
+    for nd, dg in CR_PAIRS.findall(s):
+        out.append((tuple(_crane_weight(c) for c in nd) + (0,), int(dg) if dg else 0))
+    while out and out[-1] == ((0,), 0):
+        out.pop()
+    return out
+
+
+_PAD = ((0,), 0)
+
+
+def _cmp_parts(a, b):
+    for i in range(max(len(a), len(b))):
+        x = a[i] if i < len(a) else _PAD
+        y = b[i] if i < len(b) else _PAD
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
+@total_ordering
+class CraneKey:
+    __slots__ = ("e", "up", "rev")
+
+    def __init__(self, e, up, rev):
+        self.e, self.up, self.rev = e, up, rev
+
+    def cmp(self, o):
+        if self.e != o.e:
+            return -1 if self.e < o.e else 1
+        return _cmp_parts(self.up, o.up) or _cmp_parts(self.rev, o.rev)
+
+    def __eq__(self, o):
+        return self.cmp(o) == 0
+
+    def __lt__(self, o):
+        return self.cmp(o) < 0
+
+    def __hash__(self):
+        return hash(self.e)
+
+
+def _parse_plain(t):
+    m = PLAIN_RE.fullmatch(t)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _parse_wren(t):
+    m = WREN_RE.fullmatch(t)
+    if not m:
+        return None
+    core = tuple(int(x) for x in m.groups()[:3])
+    pre = m.group(4)
+    if pre is None:
+        return core + ((1,),)
+    ids = []
+    for i in pre.split("."):
+        if i.isdigit() and i.isascii():
+            if not NUM_RE.fullmatch(i):
+                return None
+            ids.append((1, int(i)))
+        else:
+            ids.append((0, i))
+    return core + ((0, tuple(ids)),)
+
+
+_SUFFIX = {"dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, "post": 5}
+
+
+def _parse_heron(t):
+    m = HERON_RE.fullmatch(t)
+    if not m:
+        return None
+    ep = int(m.group(1)) if m.group(1) else 0
+    rel = [int(x) for x in m.group(2).split(".")]
+    while rel and rel[-1] == 0:
+        rel.pop()
+    kind = m.group(3) or m.group(5)
+    num = m.group(4) or m.group(6)
+    return (ep, tuple(rel), _SUFFIX[kind], int(num) if num else 0)
+
+
+def _parse_crane(t):
+    ep = 0
+    m = CR_EPOCH.fullmatch(t)
+    if m:
+        ep, t = int(m.group(1)), m.group(2)
+    if "-" in t:
+        up, rev = t.split("-", 1)
+    else:
+        up, rev = t, "0"
+    if not up or not ("0" <= up[0] <= "9"):
+        return None
+    if not CR_CHARS.fullmatch(up) or not CR_CHARS.fullmatch(rev):
+        return None
+    if re.search(r"[0-9]{10}", up) or re.search(r"[0-9]{10}", rev):
+        return None
+    return CraneKey(ep, _crane_part(up), _crane_part(rev))
+
+
+_PARSERS = {"plain": _parse_plain, "wren": _parse_wren, "heron": _parse_heron, "crane": _parse_crane}
+
+
+@lru_cache(maxsize=100000)
+def _vk(eco, text):
+    return _PARSERS[eco](text)
+
+
+def need_version(eco, text):
+    """Validated order key for a version text of the ecosystem, else 422."""
+    if not isinstance(text, str) or len(text) > 64:
+        raise bad("bad version")
+    k = _vk(eco, text)
+    if k is None:
+        raise bad("bad version")
+    return k
+
+
+def vk(eco, text):
+    return _vk(eco, text)
+
+
+# ---------------------------------------------------------------- helpers
+def is_int(x):
+    return type(x) is int
+
+
+def is_str(x):
+    return isinstance(x, str)
+
+
+def is_id(v):
+    return is_str(v) and ID_RE.fullmatch(v) is not None
+
+
+def is_name(v):
+    return is_str(v) and NAME_RE.fullmatch(v) is not None
+
+
+def pk(eco, name):
+    return eco + " " + name
+
+
+def unpk(p):
+    e, n = p.split(" ", 1)
+    return e, n
+
+
+def check_keys(o, required, optional=()):
+    if not isinstance(o, dict):
+        raise bad("object expected")
+    for k in required:
+        if k not in o:
+            raise bad("missing field " + k)
+    for k in o:
+        if k not in required and k not in optional:
+            raise bad("unknown field " + str(k))
+
+
+def check_day(d):
+    if not is_int(d) or d < 0:
+        raise bad("day must be an integer >= 0")
+    return d
+
+
+def check_eco(o):
+    e = o.get("ecosystem", "plain")
+    if not is_str(e) or e not in ECOS:
+        raise bad("bad ecosystem")
+    return e
+
+
+def check_criticality(c):
+    if not is_int(c) or not 1 <= c <= 5:
+        raise bad("criticality must be 1..5")
+    return c
+
+
+def check_windows(w):
+    if not isinstance(w, list) or not w or len(set(w)) != len(w):
+        raise bad("windows must be a non-empty list of distinct integers")
+    for x in w:
+        if not is_int(x) or not 0 <= x <= 6:
+            raise bad("windows entries must be 0..6")
+    return list(w)
+
+
+def in_ranges(eco, v, ranges):
+    t = vk(eco, v)
+    for r in ranges:
+        lo, hi = r["introduced"], r["fixed"]
+        if (lo is None or t >= vk(eco, lo)) and (hi is None or t < vk(eco, hi)):
+            return True
+    return False
+
+
+def fix_offset(sev):
+    if sev >= 90:
+        return 7
+    if sev >= 70:
+        return 30
+    if sev >= 40:
+        return 90
+    return 180
+
+
+def weight(dep, adv, exp, d):
+    w = dep["criticality"] * adv["severity"]
+    if adv["exploited_day"] is not None and adv["exploited_day"] <= d:
+        w *= 10
+    if d > exp["fix_by"]:
+        w *= 5
+    return w
+
+
+def find_release(p, eco, text):
+    k = vk(eco, text)
+    for r in S["releases"].get(p, ()):
+        if vk(eco, r["version"]) == k:
+            return r
+    return None
+
+
+def new_state():
+    return {"tokens": {}, "used": {}, "teams": {}, "deployments": {}, "releases": {},
+            "advisories": {}, "adv_by_pkg": {}, "exposures": {}, "plans": {},
+            "freezes": {}, "max_day": 0, "idem": {}}
+
+
+def build_reset(b):
+    check_keys(b, ["teams", "deployments", "feed_token", "scanner_token", "ops_token"])
+    st = new_state()
+    toks = st["tokens"]
+
+    def addtok(t, who):
+        if not is_str(t) or not t or t in toks:
+            raise bad("tokens must be unique non-empty strings")
+        toks[t] = who
+        st["used"][t] = 1
+
+    if not isinstance(b["teams"], list) or not isinstance(b["deployments"], list):
+        raise bad("lists expected")
+    for t in b["teams"]:
+        check_keys(t, ["team_id", "token"])
+        if not is_id(t["team_id"]) or t["team_id"] in st["teams"]:
+            raise bad("bad or duplicate team_id")
+        st["teams"][t["team_id"]] = 1
+        addtok(t["token"], "team:" + t["team_id"])
+    addtok(b["feed_token"], "feed")
+    addtok(b["scanner_token"], "scanner")
+    addtok(b["ops_token"], "ops")
+    for d in b["deployments"]:
+        check_keys(d, ["deployment_id", "team_id", "criticality", "windows"])
+        if not is_id(d["deployment_id"]) or d["deployment_id"] in st["deployments"]:
+            raise bad("bad or duplicate deployment_id")
+        if not is_str(d["team_id"]) or d["team_id"] not in st["teams"]:
+            raise bad("unknown team_id")
+        st["deployments"][d["deployment_id"]] = {
+            "deployment_id": d["deployment_id"], "team_id": d["team_id"],
+            "criticality": check_criticality(d["criticality"]),
+            "windows": check_windows(d["windows"]), "packages": {}, "last_scan_day": None}
+    return st
+
+
+def checksum(state):
+    return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def export_doc():
+    state = json.loads(json.dumps(S))
+    return {"format": "exposure-state", "version": 2, "state": state, "checksum": checksum(state)}
+
+
+S1_KEYS = {"tokens", "used", "teams", "deployments", "releases", "advisories", "adv_by_pkg",
+           "exposures", "plans", "max_day", "idem"}
+
+
+def convert_stage1(st):
+    """Turn a stage-1 state (all packages plain) into a stage-2 state."""
+    out = json.loads(json.dumps(st))
+    out["freezes"] = {}
+    out["releases"] = {pk("plain", p): [{"version": v, "day": 0, "yanked": None} for v in vs]
+                       for p, vs in st["releases"].items()}
+    out["adv_by_pkg"] = {pk("plain", p): ids for p, ids in st["adv_by_pkg"].items()}
+    for a in out["advisories"].values():
+        a["ecosystem"] = "plain"
+    for d in out["deployments"].values():
+        d["packages"] = {pk("plain", p): v for p, v in d["packages"].items()}
+    for plan in out["plans"].values():
+        plan["upgrades"] = [{"deployment_id": u["deployment_id"], "ecosystem": "plain",
+                             "package": u["package"], "version": u["version"]} for u in plan["upgrades"]]
+    return out
+
+
+def build_import(doc):
+    try:
+        check_keys(doc, ["format", "version", "state", "checksum"])
+        if doc["format"] != "exposure-state" or doc["version"] not in (1, 2):
+            raise bad()
+        st = doc["state"]
+        if not isinstance(st, dict) or checksum(st) != doc["checksum"]:
+            raise bad("checksum mismatch")
+        if doc["version"] == 1:
+            if set(st) != S1_KEYS:
+                raise bad("bad state")
+            return convert_stage1(st)
+        if set(st) != set(new_state()):
+            raise bad("bad state")
+        return json.loads(json.dumps(st))
+    except ApiError:
+        raise
+    except Exception:
+        raise bad("invalid document")
+
+
+# ---------------------------------------------------------------- views
+def pkg_list(packages):
+    out = []
+    for p in sorted(packages, key=lambda p: unpk(p)):
+        e, n = unpk(p)
+        out.append({"ecosystem": e, "package": n, "version": packages[p]})
+    return out
+
+
+def dep_view(dep):
+    return {"deployment_id": dep["deployment_id"], "team_id": dep["team_id"],
+            "criticality": dep["criticality"], "windows": dep["windows"],
+            "packages": pkg_list(dep["packages"]), "last_scan_day": dep["last_scan_day"]}
+
+
+def adv_view(a):
+    return {"advisory_id": a["advisory_id"], "ecosystem": a["ecosystem"], "package": a["package"],
+            "ranges": [dict(r) for r in a["ranges"]], "severity": a["severity"],
+            "likelihood": a["likelihood"], "published_day": a["published_day"],
+            "exploited_day": a["exploited_day"]}
+
+
+def apkey(a):
+    return pk(a["ecosystem"], a["package"])
+
+
+def exp_view(dep_id, aid, e):
+    a = S["advisories"][aid]
+    dep = S["deployments"][dep_id]
+    return {"deployment_id": dep_id, "advisory_id": aid, "ecosystem": a["ecosystem"],
+            "package": a["package"], "version": dep["packages"][apkey(a)],
+            "opened_day": e["opened_day"], "fix_by": e["fix_by"],
+            "exploited": a["exploited_day"] is not None, "overdue": S["max_day"] > e["fix_by"]}
+
+
+def recompute(dep_id, day):
+    dep = S["deployments"][dep_id]
+    old = S["exposures"].get(dep_id, {})
+    new = {}
+    for p, ver in dep["packages"].items():
+        eco = p.split(" ", 1)[0]
+        for aid in S["adv_by_pkg"].get(p, []):
+            a = S["advisories"][aid]
+            if in_ranges(eco, ver, a["ranges"]):
+                new[aid] = old.get(aid) or {"opened_day": day, "fix_by": day + fix_offset(a["severity"])}
+    if new:
+        S["exposures"][dep_id] = new
+    else:
+        S["exposures"].pop(dep_id, None)
+
+
+# ---------------------------------------------------------------- context
+class Ctx:
+    def __init__(self, caller, method, path, key, raw):
+        self.caller, self.method, self.path, self.key, self.raw = caller, method, path, key, raw
+        self.gated = False
+        self.day = None
+        self.body = None
+
+    def need_key(self):
+        k = self.key
+        if k is None or not 1 <= len(k) <= 200 or any(ord(c) < 32 or ord(c) == 127 for c in k):
+            raise bad("Idempotency-Key required (1..200 chars)")
+
+    def parse(self):
+        try:
+            def nan(_):
+                raise ValueError("nan")
+            self.body = json.loads(self.raw.decode("utf-8"), parse_constant=nan)
+        except Exception:
+            raise bad("malformed body")
+        if not isinstance(self.body, dict):
+            raise bad("object expected")
+        return self.body
+
+    def gate(self, day):
+        sig = [self.method + " " + self.path, json.dumps(self.body, sort_keys=True, separators=(",", ":"))]
+        ent = S["idem"].get(self.caller, {}).get(self.key)
+        if ent is not None:
+            if ent["sig"] == sig:
+                raise Replay(ent["status"], ent["resp"])
+            raise ApiError(409, "idempotency_key_reuse", "key used with a different request")
+        self.sig = sig
+        self.gated = True
+        self.day = day
+        if day < S["max_day"]:
+            raise ApiError(409, "stale_time", "day is before the highest accepted day")
+
+
+# ---------------------------------------------------------------- handlers
+def h_token(c):
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["day", "token"], ["team_id", "role", "feed", "scanner"])
+    day = check_day(b["day"])
+    if not is_str(b["token"]) or not b["token"]:
+        raise bad("token must be a non-empty string")
+    sel = [k for k in ("role", "feed", "scanner") if k in b]
+    if len(sel) > 1:
+        raise bad("name exactly one target")
+    if "feed" in b and b["feed"] is not True or "scanner" in b and b["scanner"] is not True:
+        raise bad("feed/scanner must be true")
+    team = None
+    if "role" in b:
+        if b["role"] not in ("team", "feed", "scanner"):
+            raise bad("bad role")
+        target = b["role"]
+    elif "feed" in b:
+        target = "feed"
+    elif "scanner" in b:
+        target = "scanner"
+    else:
+        target = "team"
+    if "team_id" in b and not is_str(b["team_id"]):
+        raise bad("team_id must be a string")
+    if target == "team":
+        if "team_id" not in b:
+            raise bad("team_id required")
+        team = b["team_id"]
+    c.gate(day)
+    if team is not None or "team_id" in b:
+        if b.get("team_id") not in S["teams"]:
+            raise notfound("unknown team")
+    if b["token"] in S["used"]:
+        raise ApiError(409, "token_taken", "token already used")
+    who = ("team:" + team) if target == "team" else target
+    for t in [t for t, w in S["tokens"].items() if w == who]:
+        del S["tokens"][t]
+    S["tokens"][b["token"]] = who
+    S["used"][b["token"]] = 1
+    out = {"team_id": team, "day": day} if target == "team" else {"role": target, "day": day}
+    return 200, {"token": out}
+
+
+def h_release(c):
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["package", "version", "day"], ["ecosystem"])
+    eco = check_eco(b)
+    if not is_name(b["package"]):
+        raise bad("bad package")
+    need_version(eco, b["version"])
+    day = check_day(b["day"])
+    c.gate(day)
+    p = pk(eco, b["package"])
+    if find_release(p, eco, b["version"]) is not None:
+        raise ApiError(409, "already_released", "already released")
+    lst = S["releases"].setdefault(p, [])
+    lst.append({"version": b["version"], "day": day, "yanked": None})
+    lst.sort(key=lambda r: vk(eco, r["version"]))
+    return 201, {"release": {"ecosystem": eco, "package": b["package"], "version": b["version"], "day": day}}
+
+
+def h_yank(c):
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["package", "version", "day"], ["ecosystem"])
+    eco = check_eco(b)
+    if not is_name(b["package"]):
+        raise bad("bad package")
+    need_version(eco, b["version"])
+    day = check_day(b["day"])
+    c.gate(day)
+    r = find_release(pk(eco, b["package"]), eco, b["version"])
+    if r is None:
+        raise ApiError(409, "unknown_release", "release not found")
+    if r["yanked"] is not None:
+        raise ApiError(409, "already_yanked", "already yanked")
+    r["yanked"] = day
+    return 200, {"yank": {"ecosystem": eco, "package": b["package"], "version": r["version"], "day": day}}
+
+
+def h_freeze(c):
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["deployment_id", "from", "until", "day"])
+    if not is_id(b["deployment_id"]):
+        raise bad("bad deployment_id")
+    day = check_day(b["day"])
+    if not is_int(b["from"]) or b["from"] < day:
+        raise bad("from must be an integer >= day")
+    if not is_int(b["until"]) or b["until"] < b["from"]:
+        raise bad("until must be an integer >= from")
+    c.gate(day)
+    dep = S["deployments"].get(b["deployment_id"])
+    if dep is None or (c.caller.startswith("team:") and dep["team_id"] != c.caller[5:]):
+        raise notfound("unknown deployment")
+    S["freezes"].setdefault(dep["deployment_id"], []).append([b["from"], b["until"]])
+    return 201, {"freeze": {"deployment_id": dep["deployment_id"], "from": b["from"],
+                            "until": b["until"], "day": day}}
+
+
+def h_adv_create(c):
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["advisory_id", "package", "ranges", "severity", "likelihood", "day"], ["ecosystem"])
+    eco = check_eco(b)
+    if not is_id(b["advisory_id"]) or not is_name(b["package"]):
+        raise bad("bad id or package")
+    rs = b["ranges"]
+    if not isinstance(rs, list) or not 1 <= len(rs) <= 10:
+        raise bad("ranges must hold 1..10 entries")
+    ranges = []
+    for r in rs:
+        check_keys(r, ["introduced", "fixed"])
+        keys = {}
+        for k in ("introduced", "fixed"):
+            if r[k] is not None:
+                keys[k] = need_version(eco, r[k])
+        if "introduced" in keys and "fixed" in keys and not keys["introduced"] < keys["fixed"]:
+            raise bad("introduced must be older than fixed")
+        ranges.append({"introduced": r["introduced"], "fixed": r["fixed"]})
+    if not is_int(b["severity"]) or not 0 <= b["severity"] <= 100:
+        raise bad("bad severity")
+    if not is_int(b["likelihood"]) or not 0 <= b["likelihood"] <= 1000:
+        raise bad("bad likelihood")
+    day = check_day(b["day"])
+    c.gate(day)
+    aid = b["advisory_id"]
+    if aid in S["advisories"]:
+        raise ApiError(409, "already_exists", "advisory exists")
+    a = {"advisory_id": aid, "ecosystem": eco, "package": b["package"], "ranges": ranges,
+         "severity": b["severity"], "likelihood": b["likelihood"], "published_day": day,
+         "exploited_day": None}
+    S["advisories"][aid] = a
+    p = apkey(a)
+    S["adv_by_pkg"].setdefault(p, []).append(aid)
+    for dep_id, dep in S["deployments"].items():
+        v = dep["packages"].get(p)
+        if v is not None and in_ranges(eco, v, ranges):
+            S["exposures"].setdefault(dep_id, {})[aid] = {"opened_day": day, "fix_by": day + fix_offset(a["severity"])}
+    return 201, {"advisory": adv_view(a)}
+
+
+def h_adv_exploited(c, aid):
+    if aid not in S["advisories"]:
+        raise notfound("unknown advisory")
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["day"])
+    day = check_day(b["day"])
+    c.gate(day)
+    a = S["advisories"][aid]
+    if a["exploited_day"] is not None:
+        raise ApiError(409, "already_exploited", "already exploited")
+    a["exploited_day"] = day
+    return 200, {"advisory": adv_view(a)}
+
+
+def h_scan(c, dep_id):
+    if dep_id not in S["deployments"]:
+        raise notfound("unknown deployment")
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["day", "packages"])
+    day = check_day(b["day"])
+    if not isinstance(b["packages"], list):
+        raise bad("packages must be a list")
+    pkgs = {}
+    for e in b["packages"]:
+        check_keys(e, ["package", "version"], ["ecosystem"])
+        eco = check_eco(e)
+        if not is_name(e["package"]):
+            raise bad("bad package")
+        need_version(eco, e["version"])
+        p = pk(eco, e["package"])
+        if p in pkgs:
+            raise bad("package listed twice")
+        pkgs[p] = e["version"]
+    c.gate(day)
+    for p, v in pkgs.items():
+        if find_release(p, p.split(" ", 1)[0], v) is None:
+            raise ApiError(409, "unknown_release", "unknown release %s %s" % (p, v))
+    dep = S["deployments"][dep_id]
+    dep["packages"] = pkgs
+    dep["last_scan_day"] = day
+    recompute(dep_id, day)
+    return 200, {"deployment": dep_view(dep)}
+
+
+def h_change(c, dep_id):
+    if dep_id not in S["deployments"]:
+        raise notfound("unknown deployment")
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["day"], ["criticality", "windows"])
+    day = check_day(b["day"])
+    if "criticality" not in b and "windows" not in b:
+        raise bad("nothing to change")
+    crit = check_criticality(b["criticality"]) if "criticality" in b else None
+    win = check_windows(b["windows"]) if "windows" in b else None
+    c.gate(day)
+    dep = S["deployments"][dep_id]
+    if crit is not None:
+        dep["criticality"] = crit
+    if win is not None:
+        dep["windows"] = win
+    return 200, {"deployment": dep_view(dep)}
+
+
+def frozen(dep_id, day):
+    for f, u in S["freezes"].get(dep_id, ()):
+        if f <= day <= u:
+            return True
+    return False
+
+
+def h_plan(c):
+    c.need_key()
+    b = c.parse()
+    check_keys(b, ["day", "slots"])
+    day = check_day(b["day"])
+    if not is_int(b["slots"]) or not 0 <= b["slots"] <= 1000:
+        raise bad("slots must be 0..1000")
+    slots = b["slots"]
+    c.gate(day)
+    if str(day) in S["plans"]:
+        raise ApiError(409, "already_planned", "day already planned")
+    cands = []
+    for dep_id, exps in S["exposures"].items():
+        dep = S["deployments"][dep_id]
+        if day % 7 not in dep["windows"] or frozen(dep_id, day):
+            continue
+        for aid, e in exps.items():
+            cands.append((-weight(dep, S["advisories"][aid], e, day), dep_id, aid))
+    cands.sort()
+    chosen = set()
+    shared = set()       # (pkey, release text) of non-plain upgrades: one slot each
+    plain_n = 0
+    ups = []
+    for _, dep_id, aid in cands:
+        a = S["advisories"][aid]
+        eco = a["ecosystem"]
+        p = apkey(a)
+        if (dep_id, p) in chosen:
+            continue
+        cur = vk(eco, S["deployments"][dep_id]["packages"][p])
+        used = plain_n + len(shared)
+        for r in S["releases"].get(p, ()):
+            if r["yanked"] is not None or not vk(eco, r["version"]) > cur:
+                continue
+            if in_ranges(eco, r["version"], a["ranges"]):
+                continue
+            if eco == "plain":
+                cost = 1
+            else:
+                cost = 0 if (p, r["version"]) in shared else 1
+            if used + cost > slots:
+                continue
+            chosen.add((dep_id, p))
+            if eco == "plain":
+                plain_n += 1
+            else:
+                shared.add((p, r["version"]))
+            ups.append({"deployment_id": dep_id, "ecosystem": eco, "package": a["package"],
+                        "version": r["version"]})
+            break
+    plan = {"day": day, "slots": slots, "upgrades": ups}
+    S["plans"][str(day)] = plan
+    return 201, {"plan": plan}
+
+
+def g_adv(c, aid):
+    a = S["advisories"].get(aid)
+    if a is None:
+        raise notfound("unknown advisory")
+    return 200, {"advisory": adv_view(a)}
+
+
+def g_dep(c, dep_id):
+    dep = S["deployments"].get(dep_id)
+    if dep is None or (c.caller.startswith("team:") and dep["team_id"] != c.caller[5:]):
+        raise notfound("unknown deployment")
+    return 200, {"deployment": dep_view(dep)}
+
+
+def g_exposures(c, query):
+    team = c.caller[5:] if c.caller.startswith("team:") else None
+    q = {}
+    for k, v in query.items():
+        if len(v) != 1:
+            raise bad("repeated parameter")
+        q[k] = v[0]
+    dep_f = q.get("deployment_id")
+    if dep_f is not None:
+        d = S["deployments"].get(dep_f)
+        if d is None or (team is not None and d["team_id"] != team):
+            raise notfound("unknown deployment")
+    limit = 100
+    if "limit" in q:
+        if not re.fullmatch(r"[0-9]{1,9}", q["limit"]) or not 1 <= int(q["limit"]) <= 500:
+            raise bad("limit out of range")
+        limit = int(q["limit"])
+    after = None
+    if "after" in q:
+        parts = q["after"].split("/")
+        if len(parts) != 2 or not is_id(parts[0]) or not is_id(parts[1]):
+            raise bad("bad after")
+        after = (parts[0], parts[1])
+    eco_f = q.get("ecosystem")
+    if eco_f is not None and eco_f not in ECOS:
+        raise bad("bad ecosystem")
+    rows = []
+    for dep_id, exps in S["exposures"].items():
+        if dep_f is not None and dep_id != dep_f:
+            continue
+        if team is not None and S["deployments"][dep_id]["team_id"] != team:
+            continue
+        for aid in exps:
+            if eco_f is not None and S["advisories"][aid]["ecosystem"] != eco_f:
+                continue
+            if after is None or (dep_id, aid) > after:
+                rows.append((dep_id, aid))
+    rows.sort()
+    page = rows[:limit]
+    return 200, {"exposures": [exp_view(d, a, S["exposures"][d][a]) for d, a in page],
+                 "has_more": len(rows) > limit}
+
+
+def g_summary(c):
+    d = S["max_day"]
+    n = od = ex = risk = 0
+    for dep_id, exps in S["exposures"].items():
+        dep = S["deployments"][dep_id]
+        for aid, e in exps.items():
+            a = S["advisories"][aid]
+            n += 1
+            if d > e["fix_by"]:
+                od += 1
+            if a["exploited_day"] is not None:
+                ex += 1
+            risk += weight(dep, a, e, d)
+    return 200, {"day": d, "open_exposures": n, "overdue": od, "exploited_open": ex, "risk": risk}
+
+
+ADV_PATH = re.compile(r"/advisories/([^/]*)")
+ADV_EXP_PATH = re.compile(r"/advisories/([^/]*)/exploited")
+DEP_PATH = re.compile(r"/deployments/([^/]*)")
+DEP_SUB_PATH = re.compile(r"/deployments/([^/]*)/(scans|changes)")
+
+STATIC = {
+    ("POST", "/tokens"): (("ops",), h_token),
+    ("POST", "/releases"): (("feed",), h_release),
+    ("POST", "/yanks"): (("feed",), h_yank),
+    ("POST", "/freezes"): (("team", "ops"), h_freeze),
+    ("POST", "/advisories"): (("feed",), h_adv_create),
+    ("POST", "/plans"): (("ops",), h_plan),
+    ("GET", "/exposures"): (("team", "ops"), "exposures"),
+    ("GET", "/summary"): (("ops",), g_summary),
+}
+
+
+def route(method, path):
+    """Return (roles, fn, args) or None."""
+    r = STATIC.get((method, path))
+    if r:
+        return r[0], r[1], ()
+    m = ADV_EXP_PATH.fullmatch(path)
+    if m and method == "POST":
+        return ("feed",), h_adv_exploited, (m.group(1),)
+    m = ADV_PATH.fullmatch(path)
+    if m and method == "GET":
+        return ("ops",), g_adv, (m.group(1),)
+    m = DEP_SUB_PATH.fullmatch(path)
+    if m and method == "POST":
+        return (("scanner",), h_scan, (m.group(1),)) if m.group(2) == "scans" else (("ops",), h_change, (m.group(1),))
+    m = DEP_PATH.fullmatch(path)
+    if m and method == "GET":
+        return ("team", "ops"), g_dep, (m.group(1),)
+    return None
+
+
+def dispatch(caller, method, path, query, key, raw):
+    """Run one authenticated request. Returns (status, body, journal?)."""
+    r = route(method, path)
+    if r is None:
+        return 404, {"error": {"code": "not_found", "message": "no such route"}}, False
+    roles, fn, args = r
+    if caller.split(":")[0] not in roles:
+        return 403, {"error": {"code": "forbidden", "message": "not allowed"}}, False
+    c = Ctx(caller, method, path, key, raw)
+    try:
+        if fn == "exposures":
+            status, body = g_exposures(c, query)
+        elif method == "GET":
+            status, body = fn(c, *args) if args else fn(c)
+        else:
+            status, body = fn(c, *args)
+    except Replay as rp:
+        return rp.status, rp.body, False
+    except ApiError as e:
+        status, body = e.status, e.body
+    if not c.gated:
+        return status, body, False
+    if status in (200, 201):
+        S["max_day"] = max(S["max_day"], c.day)
+    S["idem"].setdefault(caller, {})[c.key] = {"sig": c.sig, "status": status, "resp": body}
+    return status, body, True
+
+
+def route_exists(method, path):
+    return route(method, path) is not None
+
+
+# ---------------------------------------------------------------- dashboard
+DASHBOARD = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Exposure dashboard</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:1.5rem;color:#1b1f24}
+fieldset{border:1px solid #c8ccd0;margin:0 0 1rem}
+.err{color:#9c1c1c;font-weight:600;margin:.5rem 0}
+.sum span{display:inline-block;margin-right:1.5rem}
+table{border-collapse:collapse}td,th{border:1px solid #d5d8dc;padding:.2rem .6rem;text-align:left}
+</style></head><body>
+<h1>Exposure</h1>
+<fieldset><legend>Operations token</legend>
+<input type="password" autocomplete="off" data-testid="dashboard-token" aria-label="ops token">
+<button type="button" data-testid="dashboard-open">Open</button>
+<button type="button" data-testid="dashboard-refresh">Refresh</button>
+</fieldset>
+<div id="err" class="err" data-testid="dashboard-error" role="alert" hidden></div>
+<div id="fleet" hidden>
+<div class="sum">
+<span>Day <b data-testid="summary-day"></b></span>
+<span>Open <b data-testid="summary-open-exposures"></b></span>
+<span>Overdue <b data-testid="summary-overdue"></b></span>
+<span>Exploited open <b data-testid="summary-exploited-open"></b></span>
+<span>Risk <b data-testid="summary-risk"></b></span>
+</div>
+<p><label>Ecosystem
+<select data-testid="exposures-ecosystem">
+<option value="">All ecosystems</option><option value="plain">plain</option>
+<option value="wren">wren</option><option value="heron">heron</option><option value="crane">crane</option>
+</select></label></p>
+<div data-testid="exposures" id="rows"></div>
+</div>
+<script>
+(function () {
+  var $ = function (t) { return document.querySelector('[data-testid="' + t + '"]'); };
+  var token = null;
+  var fleet = document.getElementById('fleet'), err = document.getElementById('err');
+  var seq = 0;
+  function fail(msg) {
+    fleet.hidden = true;
+    document.getElementById('rows').textContent = '';
+    err.textContent = msg; err.hidden = false;
+  }
+  function get(path) {
+    return fetch(path, {headers: {'Authorization': 'Bearer ' + token}, cache: 'no-store'})
+      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, body: j}; }); });
+  }
+  function cell(tr, id, text) {
+    var td = document.createElement('td');
+    td.setAttribute('data-testid', id); td.textContent = text; tr.appendChild(td);
+  }
+  function load() {
+    var mine = ++seq;
+    var eco = $('exposures-ecosystem').value;
+    var q = '/exposures?limit=50' + (eco ? '&ecosystem=' + encodeURIComponent(eco) : '');
+    return Promise.all([get('/summary'), get(q)]).then(function (res) {
+      if (mine !== seq) return;
+      if (!res[0].ok || !res[1].ok) { return fail('The token was not accepted.'); }
+      var s = res[0].body;
+      ['day', 'open_exposures', 'overdue', 'exploited_open', 'risk'].forEach(function (k) {
+        $('summary-' + k.replace(/_/g, '-')).textContent = String(s[k]);
+      });
+      var rows = document.getElementById('rows'); rows.textContent = '';
+      res[1].body.exposures.forEach(function (e) {
+        var id = 'exposure-' + e.deployment_id + '/' + e.advisory_id;
+        var tr = document.createElement('div');
+        tr.setAttribute('data-testid', id);
+        var sp = function (suffix, text) {
+          var x = document.createElement('span'); x.setAttribute('data-testid', id + '-' + suffix);
+          x.textContent = text; x.style.marginRight = '1rem'; tr.appendChild(x);
+        };
+        sp('package', e.ecosystem + ' ' + e.package);
+        sp('version', e.version);
+        sp('due', String(e.fix_by));
+        sp('state', e.exploited ? 'exploited' : (e.overdue ? 'overdue' : 'open'));
+        rows.appendChild(tr);
+      });
+      err.hidden = true; err.textContent = ''; fleet.hidden = false;
+    }, function () { if (mine === seq) fail('The fleet could not be read.'); });
+  }
+  $('dashboard-open').addEventListener('click', function () {
+    token = $('dashboard-token').value; load();
+  });
+  $('dashboard-refresh').addEventListener('click', function () {
+    if (token === null) token = $('dashboard-token').value;
+    load();
+  });
+  $('exposures-ecosystem').addEventListener('change', function () {
+    if (token !== null && !fleet.hidden) load();
+  });
+})();
+</script></body></html>
+"""
+
+
+# ---------------------------------------------------------------- persistence
+def fsync_dir():
+    try:
+        fd = os.open(DATA_DIR, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def journal_append(rec):
+    JF.write((json.dumps(rec, separators=(",", ":")) + "\n").encode())
+    JF.flush()
+    os.fsync(JF.fileno())
+
+
+def journal_rewrite(rec):
+    global JF
+    tmp = JOURNAL + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write((json.dumps(rec, separators=(",", ":")) + "\n").encode())
+        f.flush()
+        os.fsync(f.fileno())
+    JF.close()
+    os.replace(tmp, JOURNAL)
+    fsync_dir()
+    JF = open(JOURNAL, "ab")
+
+
+def load():
+    global S, JF
+    os.makedirs(DATA_DIR, exist_ok=True)
+    S = new_state()
+    good = 0
+    if os.path.exists(JOURNAL):
+        with open(JOURNAL, "rb") as f:
+            data = f.read()
+        pos = 0
+        while pos < len(data):
+            nl = data.find(b"\n", pos)
+            if nl < 0:
+                break
+            try:
+                rec = json.loads(data[pos:nl].decode())
+                op = rec["op"]
+                if op == "reset":
+                    S = build_reset(rec["body"])
+                elif op == "import":
+                    S = build_import(rec["doc"])
+                else:
+                    dispatch(rec["caller"], rec["method"], rec["path"], {}, rec["key"], rec["raw"].encode())
+            except Exception as e:  # torn or unreadable tail
+                print("journal stop:", repr(e), file=sys.stderr)
+                break
+            pos = nl + 1
+            good = pos
+        if good != len(data):
+            with open(JOURNAL, "r+b") as f:
+                f.truncate(good)
+                f.flush()
+                os.fsync(f.fileno())
+    JF = open(JOURNAL, "ab")
+    fsync_dir()
+
+
+# ---------------------------------------------------------------- http
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, status, obj):
+        data = b"" if obj is None else json.dumps(obj, separators=(",", ":")).encode()
+        self.send_response(status)
+        if obj is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def err(self, status, code, msg=""):
+        self.send_json(status, {"error": {"code": code, "message": msg or code}})
+
+    def do_GET(self):
+        self.handle_req("GET")
+
+    def do_POST(self):
+        self.handle_req("POST")
+
+    def do_PUT(self):
+        self.handle_req("PUT")
+
+    def do_DELETE(self):
+        self.handle_req("DELETE")
+
+    def do_PATCH(self):
+        self.handle_req("PATCH")
+
+    def handle_req(self, method):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n > 0 else b""
+            u = urlsplit(self.path)
+            path = u.path
+            if method == "GET" and path == "/health":
+                return self.send_json(200, {"status": "ok"})
+            if method == "GET" and path == "/dashboard":
+                data = DASHBOARD.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; "
+                                 "style-src 'unsafe-inline'")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if path.startswith("/_test/"):
+                return self.test_endpoint(method, path, raw)
+            if not route_exists(method, path):
+                return self.err(404, "not_found", "no such route")
+            auth = self.headers.get("Authorization") or ""
+            token = auth[7:] if auth.startswith("Bearer ") else None
+            query = parse_qs(u.query, keep_blank_values=True)
+            key = self.headers.get("Idempotency-Key")
+            with LOCK:
+                caller = S["tokens"].get(token) if token is not None else None
+                if caller is None:
+                    return self.err(401, "unauthenticated", "missing or unknown token")
+                status, body, journal = dispatch(caller, method, path, query, key, raw)
+                if journal:
+                    journal_append({"op": "req", "caller": caller, "method": method, "path": path,
+                                    "key": key, "raw": raw.decode("utf-8")})
+            self.send_json(status, body)
+        except Exception as e:  # pragma: no cover
+            import traceback
+            traceback.print_exc()
+            try:
+                self.err(500, "internal_error", repr(e))
+            except Exception:
+                pass
+
+    def test_endpoint(self, method, path, raw):
+        global S
+        with LOCK:
+            if method == "GET" and path == "/_test/export":
+                return self.send_json(200, export_doc())
+            if method == "POST" and path in ("/_test/reset", "/_test/import"):
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                    if path == "/_test/reset":
+                        new = build_reset(body)
+                        rec = {"op": "reset", "body": body}
+                    else:
+                        new = build_import(body)
+                        rec = {"op": "import", "doc": body}
+                except ApiError as e:
+                    return self.send_json(e.status, e.body)
+                except Exception:
+                    return self.err(422, "validation_failed", "invalid body")
+                journal_rewrite(rec)
+                S = new
+                return self.send_json(204, None)
+        self.err(404, "not_found", "no such route")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+    allow_reuse_address = True
+
+
+def main():
+    load()
+    Server(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
