@@ -23,6 +23,7 @@ JOURNAL = os.path.join(DATA_DIR, "journal.jsonl")
 LOCK = threading.RLock()
 S = None
 KCACHE = {}
+READK = None   # while answering a `known` read: the number of accepted requests it may see
 JF = None
 
 ECOS = ("plain", "wren", "heron", "crane")
@@ -298,7 +299,7 @@ def new_state():
     return {"tokens": {}, "used": {}, "teams": {}, "deployments": {}, "releases": {},
             "advisories": {}, "adv_by_pkg": {}, "exposures": {}, "plans": {},
             "freezes": {}, "max_day": 0, "idem": {}, "exp_hist": {}, "scan_hist": {},
-            "chg_hist": {}, "floor": 0, "accept": {}, "log": [], "base": None,
+            "chg_hist": {}, "floor": 0, "accept": {}, "log": [], "live_from": {}, "dep_ver": {},
             "scan_floor": 0, "known_floor": 0}
 
 
@@ -335,9 +336,8 @@ def build_reset(b):
         st["deployments"][d["deployment_id"]] = {
             "deployment_id": d["deployment_id"], "team_id": d["team_id"],
             "criticality": crit, "windows": win, "packages": {}, "last_scan_day": None}
-        st["chg_hist"][d["deployment_id"]] = [[-1, crit, list(win)]]
+        st["chg_hist"][d["deployment_id"]] = [[-1, crit, list(win), 0]]
         st["scan_hist"][d["deployment_id"]] = []
-    st["base"] = {"kind": "reset", "body": json.loads(json.dumps(b))}
     return st
 
 
@@ -397,20 +397,23 @@ def convert_stage3(st):
         a["amended_day"] = None
         a["withdrawn_day"] = None
         a["withdrawn_seq"] = None
+        a["exploited_seq"] = 0 if a["exploited_day"] is not None else None
     for exps in out["exposures"].values():
         for e in exps.values():
             e.pop("fix_by", None)
+            e["seq"] = 0
     hist = {}
     for dep, aid, opened, _fb, closed in out["exp_hist"]:
-        hist.setdefault(dep, []).append([aid, opened, closed])
+        hist.setdefault(dep, []).append([aid, opened, closed, 0, 0])
     out["exp_hist"] = hist
     out["scan_hist"] = {i: [[d, 0, p] for d, p in lst] for i, lst in out["scan_hist"].items()}
+    out["chg_hist"] = {i: [x + [0] for x in lst] for i, lst in out["chg_hist"].items()}
     out["accept"] = {}
     out["log"] = []
     out["scan_floor"] = out["max_day"]
     out["known_floor"] = out["max_day"]
-    out["base"] = None
-    out["base"] = {"kind": "state", "state": json.loads(json.dumps(out))}
+    out["live_from"] = {}
+    out["dep_ver"] = {}
     return out
 
 
@@ -463,14 +466,15 @@ def dep_state_at(dep_id, as_of):
     dep = S["deployments"][dep_id]
     if as_of is None:
         return dep["criticality"], dep["windows"], dep["packages"], dep["last_scan_day"]
+    k = READK
     crit, win = dep["criticality"], dep["windows"]
-    for d, cr, w in reversed(S["chg_hist"][dep_id]):
-        if d <= as_of:
+    for d, cr, w, sq in reversed(S["chg_hist"][dep_id]):
+        if d <= as_of and (k is None or sq <= k):
             crit, win = cr, w
             break
     pkgs, last = {}, None
-    for d, _sq, pk_ in reversed(S["scan_hist"][dep_id]):
-        if d <= as_of:
+    for d, sq, pk_ in reversed(S["scan_hist"][dep_id]):
+        if d <= as_of and (k is None or sq <= k):
             pkgs, last = pk_, d
             break
     return crit, win, pkgs, last
@@ -526,18 +530,45 @@ def via_of(graph, target):
     return sorted(names)
 
 
+def nseq():
+    """The acceptance number the request being handled gets if it is accepted."""
+    return len(S["log"]) + 1
+
+
+def version_at(dep_id, k):
+    """The exposure bookkeeping of a deployment as it stood after k accepted requests."""
+    if S["live_from"].get(dep_id, 0) <= k:
+        return S["exposures"].get(dep_id, {}), S["exp_hist"].get(dep_id, [])
+    best = ({}, [])
+    for frm, exps, hist in S["dep_ver"].get(dep_id, ()):
+        if frm <= k:
+            best = (exps, hist)
+    return best
+
+
 def exposure_records(as_of):
     """(dep_id, advisory_id, record) of the exposures open at the end of day as_of (None: now)."""
+    k = READK
     out = []
-    for dep_id, exps in S["exposures"].items():
+    if k is None:
+        for dep_id, exps in S["exposures"].items():
+            for aid, e in exps.items():
+                if as_of is None or e["opened_day"] <= as_of:
+                    out.append((dep_id, aid, e))
+        if as_of is not None:
+            for dep_id, hist in S["exp_hist"].items():
+                for aid, opened, closed, _os, _cs in hist:
+                    if opened <= as_of < closed:
+                        out.append((dep_id, aid, {"opened_day": opened}))
+        return out
+    for dep_id in S["deployments"]:
+        exps, hist = version_at(dep_id, k)
         for aid, e in exps.items():
-            if as_of is None or e["opened_day"] <= as_of:
+            if e["seq"] <= k and e["opened_day"] <= as_of:
                 out.append((dep_id, aid, e))
-    if as_of is not None:
-        for dep_id, hist in S["exp_hist"].items():
-            for aid, opened, closed in hist:
-                if opened <= as_of < closed:
-                    out.append((dep_id, aid, {"opened_day": opened}))
+        for aid, opened, closed, osq, csq in hist:
+            if osq <= k and opened <= as_of and (csq > k or as_of < closed):
+                out.append((dep_id, aid, {"opened_day": opened}))
     return out
 
 
@@ -545,17 +576,19 @@ def sev_at(a, day):
     """The advisory's severity at the end of day (None: the latest)."""
     if day is None:
         return a["severity"]
+    k = READK
     sev = a["versions"][0][3]
     for v in a["versions"]:
-        if v[0] <= day:
+        if v[0] <= day and (k is None or v[1] <= k):
             sev = v[3]
     return sev
 
 
 def accepted_until(dep_id, aid, day):
+    k = READK
     best = None
-    for f, u in S["accept"].get(dep_id, {}).get(aid, ()):
-        if f <= day <= u and (best is None or u > best):
+    for f, u, sq in S["accept"].get(dep_id, {}).get(aid, ()):
+        if f <= day <= u and (k is None or sq <= k) and (best is None or u > best):
             best = u
     return best
 
@@ -566,7 +599,8 @@ def exp_calc(dep_id, aid, opened, as_of, today, crit):
     sev = sev_at(a, as_of)
     fix_by = opened + fix_offset(sev)
     au = accepted_until(dep_id, aid, today)
-    exploited = a["exploited_day"] is not None and a["exploited_day"] <= today
+    exploited = (a["exploited_day"] is not None and a["exploited_day"] <= today
+                 and (READK is None or a["exploited_seq"] <= READK))
     if au is not None:
         return fix_by, au, exploited, False, 0
     late = today > fix_by
@@ -589,7 +623,7 @@ def close_exposure(dep_id, aid, day):
     e = exps.pop(aid)
     if not exps:
         S["exposures"].pop(dep_id)
-    S["exp_hist"].setdefault(dep_id, []).append([aid, e["opened_day"], day])
+    S["exp_hist"].setdefault(dep_id, []).append([aid, e["opened_day"], day, e["seq"], nseq()])
 
 
 def recompute(dep_id, day):
@@ -602,10 +636,10 @@ def recompute(dep_id, day):
         for aid in S["adv_by_pkg"].get(p, []):
             a = S["advisories"][aid]
             if a["withdrawn_day"] is None and in_ranges(eco, ver, a["ranges"]):
-                new[aid] = old.get(aid) or {"opened_day": day}
+                new[aid] = old.get(aid) or {"opened_day": day, "seq": nseq()}
     for aid, e in old.items():
         if aid not in new:
-            S["exp_hist"].setdefault(dep_id, []).append([aid, e["opened_day"], day])
+            S["exp_hist"].setdefault(dep_id, []).append([aid, e["opened_day"], day, e["seq"], nseq()])
     if new:
         S["exposures"][dep_id] = new
     else:
@@ -613,7 +647,12 @@ def recompute(dep_id, day):
 
 
 def rebuild_dep(dep_id):
-    """Work out every exposure of a deployment again from its scans and the advisories' timelines."""
+    """Work out every exposure of a deployment again from its scans and the advisories' timelines.
+    The bookkeeping it replaces is kept, so a `known` read can still see it."""
+    S["dep_ver"].setdefault(dep_id, []).append([S["live_from"].get(dep_id, 0),
+                                                S["exposures"].get(dep_id, {}),
+                                                S["exp_hist"].get(dep_id, [])])
+    S["live_from"][dep_id] = nseq()
     scans = S["scan_hist"][dep_id]
     pkeys = set()
     for _d, _sq, pkgs in scans:
@@ -635,7 +674,8 @@ def rebuild_dep(dep_id):
         ranges = None
         withdrawn = False
         since = None
-        for d, _sq, kind, val in evs:
+        since_sq = None
+        for d, sq, kind, val in evs:
             if kind == 0:
                 pkgs = val
             elif kind == 1:
@@ -645,12 +685,12 @@ def rebuild_dep(dep_id):
             holds = (not withdrawn and ranges is not None and pkgs is not None and p in pkgs
                      and in_ranges(eco, pkgs[p], ranges))
             if holds and since is None:
-                since = d
+                since, since_sq = d, sq
             elif not holds and since is not None:
-                hist.append([aid, since, d])
+                hist.append([aid, since, d, since_sq, sq])
                 since = None
         if since is not None:
-            opened.setdefault(aid, {"opened_day": since})
+            opened.setdefault(aid, {"opened_day": since, "seq": since_sq})
     if hist:
         S["exp_hist"][dep_id] = hist
     else:
@@ -868,7 +908,7 @@ def h_adv_create(c):
         raise ApiError(409, "already_exists", "advisory exists")
     a = {"advisory_id": aid, "ecosystem": eco, "package": b["package"], "ranges": ranges,
          "severity": b["severity"], "likelihood": b["likelihood"], "published_day": day,
-         "exploited_day": None, "versions": [[day, len(S["log"]) + 1, ranges, b["severity"]]],
+         "exploited_day": None, "exploited_seq": None, "versions": [[day, len(S["log"]) + 1, ranges, b["severity"]]],
          "amended_day": None, "withdrawn_day": None, "withdrawn_seq": None}
     S["advisories"][aid] = a
     p = apkey(a)
@@ -876,7 +916,7 @@ def h_adv_create(c):
     for dep_id, dep in S["deployments"].items():
         v = dep["packages"].get(p)
         if v is not None and in_ranges(eco, v, ranges):
-            S["exposures"].setdefault(dep_id, {})[aid] = {"opened_day": day}
+            S["exposures"].setdefault(dep_id, {})[aid] = {"opened_day": day, "seq": nseq()}
     return 201, {"advisory": adv_view(a)}
 
 
@@ -901,6 +941,7 @@ def h_adv_exploited(c, aid):
     if since is not None and since < a["published_day"]:
         raise ApiError(409, "before_publication", "since is before publication")
     a["exploited_day"] = day if since is None else since
+    a["exploited_seq"] = nseq()
     return 200, {"advisory": adv_view(a)}
 
 
@@ -913,7 +954,7 @@ def reevaluate(aid, day):
         holds = v is not None and in_ranges(eco, v, a["ranges"])
         is_open = aid in S["exposures"].get(dep_id, {})
         if holds and not is_open:
-            S["exposures"].setdefault(dep_id, {})[aid] = {"opened_day": day}
+            S["exposures"].setdefault(dep_id, {})[aid] = {"opened_day": day, "seq": nseq()}
         elif is_open and not holds:
             close_exposure(dep_id, aid, day)
 
@@ -978,7 +1019,7 @@ def h_accept(c):
         raise notfound("unknown deployment")
     if b["advisory_id"] not in S["exposures"].get(dep["deployment_id"], {}):
         raise ApiError(409, "not_exposed", "no open exposure")
-    S["accept"].setdefault(dep["deployment_id"], {}).setdefault(b["advisory_id"], []).append([day, b["until"]])
+    S["accept"].setdefault(dep["deployment_id"], {}).setdefault(b["advisory_id"], []).append([day, b["until"], nseq()])
     return 201, {"acceptance": {"deployment_id": dep["deployment_id"], "advisory_id": b["advisory_id"],
                                 "from": day, "until": b["until"]}}
 
@@ -1042,7 +1083,7 @@ def h_change(c, dep_id):
         dep["criticality"] = crit
     if win is not None:
         dep["windows"] = win
-    S["chg_hist"][dep_id].append([day, dep["criticality"], list(dep["windows"])])
+    S["chg_hist"][dep_id].append([day, dep["criticality"], list(dep["windows"]), nseq()])
     return 200, {"deployment": dep_view(dep)}
 
 
@@ -1304,45 +1345,22 @@ def parse_known(q, as_of):
     return v
 
 
-def state_for_known(known):
-    """The service as it stood once it had accepted every request up to the first one dated after `known`."""
-    global S
-    log = S["log"]
-    k = len(log)
-    for i, rec in enumerate(log):
-        if rec[5] > known:
-            k = i
-            break
-    if k == len(log):
-        return S
-    st = KCACHE.get(k)
-    if st is None:
-        base = S["base"]
-        st = build_reset(base["body"]) if base["kind"] == "reset" else json.loads(json.dumps(base["state"]))
-        old = S
-        S = st
-        try:
-            for caller, method, path, key, raw, day in old["log"][:k]:
-                if method == "POST" and path == "/plans":
-                    st["max_day"] = max(st["max_day"], day)
-                    continue
-                dispatch(caller, method, path, {}, key, raw.encode())
-        finally:
-            S = old
-        if len(KCACHE) > 8:
-            KCACHE.clear()
-        KCACHE[k] = st
-    return st
+def known_cut(known):
+    """How many accepted requests came before the first one dated after `known` (None: all of them)."""
+    for i, d in enumerate(S["log"]):
+        if d > known:
+            return i
+    return None
 
 
-def use_state(st, fn):
-    global S
-    old = S
-    S = st
+def with_known(known, fn):
+    global READK
+    old = READK
+    READK = None if known is None else known_cut(known)
     try:
         return fn()
     finally:
-        S = old
+        READK = old
 
 
 def g_exposures(c, query):
@@ -1369,9 +1387,7 @@ def g_exposures(c, query):
     eco_f = q.get("ecosystem")
     if eco_f is not None and eco_f not in ECOS:
         raise bad("bad ecosystem")
-    st = S if known is None else state_for_known(known)
-    work = lambda: list_exposures(team, dep_f, limit, after, as_of, eco_f)
-    return 200, (work() if st is S else use_state(st, work))
+    return 200, with_known(known, lambda: list_exposures(team, dep_f, limit, after, as_of, eco_f))
 
 
 def list_exposures(team, dep_f, limit, after, as_of, eco_f):
@@ -1404,8 +1420,7 @@ def g_summary(c):
     q = qdict(c.query)
     as_of = parse_as_of(q)
     known = parse_known(q, as_of)
-    st = S if known is None else state_for_known(known)
-    return 200, (summarize(as_of) if st is S else use_state(st, lambda: summarize(as_of)))
+    return 200, with_known(known, lambda: summarize(as_of))
 
 
 def summarize(as_of):
@@ -1485,7 +1500,7 @@ def dispatch(caller, method, path, query, key, raw):
         return status, body, False
     if status in (200, 201):
         S["max_day"] = max(S["max_day"], c.day)
-        S["log"].append([caller, method, path, key, raw.decode("utf-8"), c.day])
+        S["log"].append(c.day)
     S["idem"].setdefault(caller, {})[c.key] = {"sig": c.sig, "status": status, "resp": body}
     return status, body, True
 
