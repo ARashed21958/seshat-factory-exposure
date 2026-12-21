@@ -1,0 +1,24 @@
+{
+  "workspace": "C:\\Users\\HP\\Downloads\\factory-app",
+  "sessions": 4,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 380,
+      "cache_write": 613625,
+      "cache_read": 28941501,
+      "output": 286786,
+      "first": "2026-12-20T21:55:39.348Z",
+      "last": "2026-12-21T00:42:08.690Z",
+      "sessions": 3
+    },
+    "claude-haiku-5-5": {
+      "input": 86,
+      "cache_write": 216647,
+      "cache_read": 5661136,
+      "output": 69555,
+      "first": "2026-12-20T21:47:32.479Z",
+      "last": "2026-12-21T00:42:14.060Z",
+      "sessions": 1
+    }
+  }
+}
